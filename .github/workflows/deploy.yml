@@ -44,22 +44,140 @@ jobs:
           DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
           DOCKERHUB_REPOSITORY: ${{ vars.DOCKERHUB_REPOSITORY }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-        run: bash scripts/build-and-push.sh
+        run: |
+          set -euo pipefail
 
-      - name: Apply manifests and smoke test
+          : "${DOCKERHUB_USERNAME:?Set the DOCKERHUB_USERNAME repository variable}"
+          : "${DOCKERHUB_REPOSITORY:?Set the DOCKERHUB_REPOSITORY repository variable}"
+          : "${DOCKERHUB_TOKEN:?Set the DOCKERHUB_TOKEN repository secret}"
+          : "${GITHUB_SHA:?GitHub Actions did not supply the commit SHA}"
+          : "${GITHUB_OUTPUT:?GitHub Actions did not supply the output file}"
+          [[ "$DOCKERHUB_USERNAME" =~ ^[a-z0-9]+$ ]]
+          [[ "$DOCKERHUB_REPOSITORY" =~ ^[a-z0-9]+([._-][a-z0-9]+)*$ ]]
+          [[ "$GITHUB_SHA" =~ ^[a-f0-9]{40}$ ]]
+
+          work=$(mktemp -d)
+          export DOCKER_CONFIG="$work"
+          logged_in=false
+          cleanup() {
+              if [[ "$logged_in" == true ]]; then
+                  docker logout docker.io >/dev/null 2>&1 || true
+              fi
+              rm -rf -- "$work"
+          }
+          trap cleanup EXIT
+
+          repository="docker.io/$DOCKERHUB_USERNAME/$DOCKERHUB_REPOSITORY"
+          tag="$repository:$GITHUB_SHA"
+
+          docker build --pull --tag "$tag" .
+          docker run --rm "$tag" python -c \
+            "import app; config=app.load_config(); assert app.get_response('/readyz', config)[0] == 200; assert app.get_response('/items', config)[0] == 200"
+
+          printf '%s\n' "$DOCKERHUB_TOKEN" | docker login docker.io \
+            --username "$DOCKERHUB_USERNAME" --password-stdin
+          logged_in=true
+          unset DOCKERHUB_TOKEN
+          docker push "$tag" | tee "$work/push.log"
+
+          digest=$(awk '$2 == "digest:" && $3 ~ /^sha256:/ {print $3}' "$work/push.log" | tail -n 1)
+          if [[ ! "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+              printf '%s\n' 'Could not find a valid registry digest in docker push output.' >&2
+              exit 1
+          fi
+          printf 'Published %s@%s\n' "$repository" "$digest"
+          printf 'image_ref=%s@%s\n' "$repository" "$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Apply manifests and wait for rollout
         if: inputs.operation == 'deploy'
         shell: bash
         env:
           IMAGE_REF: ${{ steps.publish.outputs.image_ref }}
-        run: bash scripts/deploy.sh
+        run: |
+          set -euo pipefail
 
-      - name: Roll back and smoke test
+          : "${IMAGE_REF:?The publish step must provide the image digest}"
+          if [[ ! "$IMAGE_REF" =~ ^docker[.]io/[a-z0-9]+/[a-z0-9._-]+@sha256:[a-f0-9]{64}$ ]]; then
+              printf '%s\n' 'Expected a Docker Hub image reference by digest.' >&2
+              exit 1
+          fi
+
+          namespace=inventory-pipeline
+          work=$(mktemp -d)
+          cleanup() {
+              rm -f -- "$work/deployment.yaml" "$work/service.yaml" "$work/kustomization.yaml"
+              rmdir -- "$work"
+          }
+          trap cleanup EXIT
+
+          test -r "${KUBECONFIG:?Set the runner kubeconfig path}"
+          cp -- k8s/{deployment,service,kustomization}.yaml "$work/"
+          cat >> "$work/kustomization.yaml" <<EOF
+          images:
+            - name: inventory-placeholder
+              newName: ${IMAGE_REF%@*}
+              digest: ${IMAGE_REF#*@}
+          EOF
+
+          kubectl -n "$namespace" apply -k "$work"
+          kubectl -n "$namespace" rollout status deployment/inventory --timeout=180s
+          kubectl -n "$namespace" get deployment inventory \
+            -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
+
+      - name: Roll back and wait for rollout
         if: inputs.operation == 'rollback'
         shell: bash
         run: |
           kubectl -n inventory-pipeline rollout undo deployment/inventory
           kubectl -n inventory-pipeline rollout status deployment/inventory --timeout=180s
-          bash scripts/check-service.sh
+
+      - name: Smoke test the Kubernetes Service
+        if: inputs.operation == 'deploy' || inputs.operation == 'rollback'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          namespace=inventory-pipeline
+          work=$(mktemp -d)
+          forward_pid=
+          cleanup() {
+              if [[ -n "$forward_pid" ]]; then
+                  kill "$forward_pid" 2>/dev/null || true
+                  wait "$forward_pid" 2>/dev/null || true
+              fi
+              rm -f -- "$work/forward.log" "$work/items.json"
+              rmdir -- "$work"
+          }
+          trap cleanup EXIT
+
+          kubectl -n "$namespace" port-forward --address 127.0.0.1 \
+            service/inventory :80 > "$work/forward.log" 2>&1 &
+          forward_pid=$!
+
+          port=
+          for attempt in {1..20}; do
+              port=$(sed -n 's|^Forwarding from 127[.]0[.]0[.]1:\([0-9][0-9]*\) -> .*|\1|p' \
+                  "$work/forward.log" | head -n 1)
+              [[ -n "$port" ]] && break
+              kill -0 "$forward_pid" 2>/dev/null || break
+              sleep 1
+          done
+          if [[ -z "$port" ]]; then
+              cat "$work/forward.log" >&2
+              exit 1
+          fi
+
+          curl --fail --silent --show-error --max-time 5 \
+              "http://127.0.0.1:$port/items" --output "$work/items.json"
+          python3 - "$work/items.json" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          payload = json.loads(Path(sys.argv[1]).read_text())
+          assert any(item["sku"] == "adapter" for item in payload["items"])
+          print("PASS: inventory Service returned the adapter item")
+          PY
 
       - name: Show cluster status
         if: always() && !cancelled()
