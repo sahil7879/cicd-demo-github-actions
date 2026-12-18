@@ -1,0 +1,11 @@
+.git/
+.github/
+k8s/
+scripts/
+tests/
+__pycache__/
+.env
+*.pem
+*.key
+*kubeconfig*
+README.md

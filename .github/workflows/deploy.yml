@@ -1,0 +1,43 @@
+name: Build Docker image and deploy to Kubernetes
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: inventory-kubernetes-deployment
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, linux, x64, k8s-lab]
+    timeout-minutes: 20
+    steps:
+      - name: Check out trusted main revision
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Run application tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Build, test and push Docker image
+        id: publish
+        shell: bash
+        env:
+          DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
+          DOCKERHUB_REPOSITORY: ${{ vars.DOCKERHUB_REPOSITORY }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: bash scripts/build-and-push.sh
+
+      - name: Apply manifests and smoke test
+        shell: bash
+        env:
+          IMAGE_REF: ${{ steps.publish.outputs.image_ref }}
+          KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}
+        run: bash scripts/deploy.sh
