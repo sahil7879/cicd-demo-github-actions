@@ -27,6 +27,12 @@ rules:
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["get", "list"]
+  - apiGroups: ["apps"]
+    resources: ["replicasets"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["get", "list"]
   - apiGroups: [""]
     resources: ["pods/portforward"]
     verbs: ["get", "create"]
@@ -44,3 +50,12 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: inventory-deployer
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: inventory-runner-token
+  namespace: inventory-pipeline
+  annotations:
+    kubernetes.io/service-account.name: inventory-deployer
+type: kubernetes.io/service-account-token

@@ -1,137 +1,114 @@
 # Inventory CI/CD on an existing kubeadm cluster
 
-Push these files to a dedicated **private GitHub repository**. The GitHub Actions runner on your Ubuntu control-plane node runs the tests, builds and pushes a Docker image, then applies the Deployment and Service to your existing three-node cluster. Kubernetes pulls the tested image by digest and can schedule its Pods on the workers.
+Use your existing three-node Ubuntu kubeadm cluster and Docker installation on the control-plane node. The **one-time installer** registers the GitHub runner as a systemd service and prepares its Kubernetes credentials. After setup, deploys and routine checks run from **GitHub Actions**.
 
-This lab uses a public Docker Hub image repository under your account. Use only the sample data here. GitHub recommends private repositories for self-hosted runners because trusted workflows execute on the runner machine. Standard Docker socket access grants root-level privileges on that node, so use this arrangement on the training cluster with trusted repository writers. [GitHub runner setup](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/add-runners) · [Docker group privileges](https://docs.docker.com/engine/install/linux-postinstall/)
+| Where | What runs |
+| --- | --- |
+| Participant's browser or laptop | Fork or copy files, configure GitHub and Docker Hub, and start workflows |
+| Control-plane node | The self-hosted runner tests the app, builds and pushes the Docker image, and applies the Kubernetes manifests |
+| Kubernetes cluster | Worker nodes pull the published image. A ClusterIP Service routes traffic to the Ready Pod |
 
-## 1. Prepare your self-hosted runner
+Use a dedicated training cluster and a private repository with trusted writers for this runner. A Docker-enabled runner account has root-equivalent access to the control-plane host. Keep the sample Docker Hub image public and synthetic, so the workers can pull it without registry credentials. [GitHub runner guidance](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/add-runners) · [Docker daemon permissions](https://docs.docker.com/engine/install/linux-postinstall/)
 
-Confirm the dedicated runner in **Settings → Actions → Runners** is online and has the custom label *k8s-lab*. The workflow also expects the default labels *self-hosted*, *linux*, and *x64*. Use the current Linux x64 installation instructions from that screen.
+## 1. Get the files and create your private deployment copy
 
-Run these checks as the OS account that runs the runner service.
+**Trainer.** Publish this updated starter to the course repository before distributing the fork link. The updated version has `scripts/setup-runner.sh` and the manual workflow with **deploy** and **status** options. If desired, enable **Settings → General → Template repository** so participants can create private copies directly.
+
+**Participants.** Open [the trainer's repository](https://github.com/sahil7879/cicd-demo-github-actions) and click **Fork → Create fork**. Keep this fork for browsing and source exercises. A GitHub fork of a public repository stays public. The self-hosted runner uses a private deployment copy made from the same files. [GitHub fork visibility](https://docs.github.com/en/pull-requests/reference/forks)
+
+Choose one way to create the private deployment copy:
+
+- If **Use this template** is available on the trainer's repo, choose **Use this template → Create a new repository**, name it `inventory-cicd`, and select **Private**.
+- Otherwise, create a new **Private** repository named `inventory-cicd` under your own GitHub account. Leave the README, `.gitignore`, and license options unchecked. On your laptop, use the following commands in Git Bash, PowerShell, or a terminal with Git. Replace both `YOUR_GITHUB_USERNAME` placeholders.
 
 ```bash
-docker info
-kubectl version --client
-python3 --version
-curl --version
+git clone https://github.com/YOUR_GITHUB_USERNAME/cicd-demo-github-actions.git inventory-cicd
+cd inventory-cicd
+git remote set-url origin https://github.com/YOUR_GITHUB_USERNAME/inventory-cicd.git
+git push -u origin main
 ```
 
-If the runner account was just added to the Docker group, restart its runner service before retesting. Give the cluster nodes egress to Docker Hub. The control-plane runner uses the existing Docker daemon for builds. Your Kubernetes container runtime still pulls the image from Docker Hub using its own network connection.
+`clone` copies your fork. `remote set-url` points the local clone at the new private repo. `push -u` publishes `main` and records its upstream. If GitHub prompts for HTTPS credentials, use your approved Git authentication, with permissions to write contents and workflows. Confirm the destination shows **Private** and contains `.github/workflows/deploy.yml`, `scripts/setup-runner.sh`, and `k8s/`. If you downloaded the course ZIP, its root is already the repo layout. Upload all files, including `.github/`, to the private repo. [Create a repository from a template](https://docs.github.com/en/repositories/creating-and-managing-repositories/creating-a-repository-from-a-template)
 
-## 2. Prepare Docker Hub and GitHub settings
+## 2. Set up Docker Hub and GitHub Actions
 
-Create a **public** Docker Hub repository under your Docker Hub username and generate a Docker Hub access token with write permissions. In the private GitHub repository, open **Settings → Secrets and variables → Actions**.
+1. Sign in to Docker Hub and create a **public** repository under your Docker Hub account, for example `inventory-cicd`.
+2. In Docker Hub account settings, generate a personal access token with **Read & Write** access so the pipeline can push an image.
+3. In your **private** GitHub repository, open **Settings → Secrets and variables → Actions**. Create these entries exactly as named.
 
 | Type | Name | Value |
 | --- | --- | --- |
-| Variable | DOCKERHUB_USERNAME | Your Docker Hub username in lowercase. |
-| Variable | DOCKERHUB_REPOSITORY | The Docker Hub repository name only, for example inventory-cicd. |
-| Secret | DOCKERHUB_TOKEN | Your Docker Hub access token. |
-| Secret | KUBECONFIG_B64 | Base64 of the dedicated Kubernetes kubeconfig generated below. |
+| Repository variable | `DOCKERHUB_USERNAME` | Your lowercase Docker Hub username |
+| Repository variable | `DOCKERHUB_REPOSITORY` | The repository name only, for example `inventory-cicd` |
+| Repository secret | `DOCKERHUB_TOKEN` | The Docker Hub access token from step 2 |
 
-The package name is assembled as `docker.io/USERNAME/REPOSITORY`. Kubernetes workers pull this public image without an image pull secret. [Docker Hub access tokens](https://docs.docker.com/security/access-tokens/)
+GitHub's workflow token handles checkout. The one-time installer stores Kubernetes access on the control-plane runner, so this version uses no Kubernetes credential in GitHub. [Docker Hub access tokens](https://docs.docker.com/security/access-tokens/)
 
-## 3. Create the deployment credentials once
+## 3. Use your one SSH session to install the runner
 
-On the control-plane node, use your existing admin context to apply the bootstrap manifest. This assumes you have a copy of these files on the node in your current directory. Apply it once.
+Complete Module 7 first. The three nodes should be Ready, Docker should already work on the Ubuntu x86-64 control-plane node, and your normal Ubuntu SSH user should have `sudo` plus the admin `kubectl` context. Run the installer on that node.
 
-```bash
-kubectl config current-context
-kubectl get nodes -o wide
-kubectl apply -f k8s/bootstrap.yaml
-```
-
-The bootstrap creates the `inventory-pipeline` namespace, the `inventory-deployer` service account and its scoped permissions. It does not deploy the application. The workflow applies the application files on each run.
-
-In the same admin shell, run the following block to create the GitHub secret value. Keep tracing off and copy the final Base64 line directly into the GitHub secret. Base64 encodes the credentials and must be handled as a secret. The token requests a four-hour lifetime. Renew the secret if the token expires.
+1. In the **private** GitHub repo open **Settings → Actions → Runners → New self-hosted runner → Linux → x64**. Leave the page open. The registration command contains `--token` followed by a temporary runner registration token.
+2. Open `scripts/setup-runner.sh` from the ZIP or the private repository and copy the **raw file contents**, including the first line and all indentation.
+3. Open your single SSH session to the control-plane node using the same method as the Kubernetes lab.
 
 ```bash
-(
-    set -euo pipefail
-    api_server=$(kubectl config view --minify --raw \
-        -o jsonpath='{.clusters[0].cluster.server}')
-    ca_data=$(kubectl config view --minify --raw --flatten \
-        -o jsonpath='{.clusters[0].cluster.certificate-authority-data}')
-    token=$(kubectl -n inventory-pipeline create token inventory-deployer --duration=4h)
-    test -n "$api_server" && test -n "$ca_data" && test -n "$token" || exit 1
-
-    work=$(mktemp -d)
-    trap 'rm -f -- "$work/config"; rmdir -- "$work"' EXIT
-    umask 077
-    cat > "$work/config" <<EOF
-apiVersion: v1
-kind: Config
-clusters:
-  - name: lab
-    cluster:
-      server: $api_server
-      certificate-authority-data: $ca_data
-users:
-  - name: inventory-deployer
-    user:
-      token: $token
-contexts:
-  - name: inventory-pipeline
-    context:
-      cluster: lab
-      user: inventory-deployer
-      namespace: inventory-pipeline
-current-context: inventory-pipeline
-EOF
-    kubectl --kubeconfig "$work/config" auth can-i create deployments -n inventory-pipeline
-    kubectl --kubeconfig "$work/config" auth can-i create services -n inventory-pipeline
-    base64 -w 0 "$work/config"
-    printf '\n'
-)
+ssh -i PATH_TO_KEY.pem ubuntu@CONTROL_PLANE_ADDRESS
 ```
 
-`config view --minify --flatten` reads the active cluster's server and embedded CA. `create token` issues a credential for the namespace's deployment account. `auth can-i` should print `yes` for both permissions before the encoded line. The generated kubeconfig uses the active API address, which must be reachable from the runner. [Kubernetes service account tokens](https://kubernetes.io/docs/reference/kubectl/generated/kubectl_create/kubectl_create_token/)
-
-## 4. Push and verify
-
-Commit the files at your repository root, including the hidden `.github/` directory, and push `main`. Or open **Actions → Build Docker image and deploy to Kubernetes → Run workflow** to rerun `main` after fixing settings. The workflow runs only for this trusted branch. On the first successful run, expect:
-
-1. The Python tests pass and Docker builds the image.
-2. Docker Hub receives an image tag named with the commit SHA. The run logs its published digest.
-3. The deployment script substitutes that digest into the checked-in Kubernetes manifests and runs `kubectl apply -k`. `kubectl rollout status` waits for the Deployment to be ready.
-4. A temporary local Service port-forward returns the sample adapter item and the job reports `PASS`.
-
-From the control-plane shell, check the result.
+4. In that terminal, type this line and press Enter.
 
 ```bash
-kubectl -n inventory-pipeline get deployment,pods,svc -o wide
-kubectl -n inventory-pipeline get deployment inventory \
-  -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
-kubectl -n inventory-pipeline port-forward --address 127.0.0.1 service/inventory 18080:80
+cat > "$HOME/setup-runner.sh" <<'INVENTORY_RUNNER_INSTALL'
 ```
 
-In a second SSH session, run `curl -fsS http://127.0.0.1:18080/items`. Stop the foreground port-forward with `Ctrl+C`. `-n` targets the namespace, `-o wide` shows placement details, and `port-forward` lets you test the ClusterIP Service locally through the API.
+5. Paste the full raw script. On a new line, type `INVENTORY_RUNNER_INSTALL` by itself and press Enter. The quoted delimiter keeps the shell from expanding the pasted script.
+6. Run the following, with your private repository URL. Paste the token from step 1 at the hidden prompt. Keep the same session open until installation and the first **status** run succeed. If the registration token expired, refresh the GitHub runner setup page to get a new one.
 
-To change the app, edit `release.json` or `app.py` and push a reviewed change to `main`. For a quick update demonstration, change the sample release message and check it at `/readyz` after the next run.
+```bash
+bash "$HOME/setup-runner.sh" https://github.com/YOUR_GITHUB_USERNAME/inventory-cicd
+```
 
-## Repository layout
+The script checks the current cluster, provisions the dedicated `gha-inventory` OS account, installs the verified Linux x64 runner package, and registers it with label `k8s-lab`. It then creates the `inventory-pipeline` namespace and a scoped service account, writes the local kubeconfig, and starts the runner as a systemd service. Rerun the same script in this first session if setup is interrupted. Its installer embeds the RBAC manifest so you only have to copy one file.
 
-| Path | Purpose |
+The runner kubeconfig lives at `/home/gha-inventory/.kube/config` with mode `0600`. It uses a manually created, long-lived service account token for this training setup. This avoids recurring SSH sessions to refresh a short-lived token. Treat that file as a credential. Revoking the `inventory-runner-token` Secret or deleting the lab namespace from any authorized admin context revokes the lab access. [Kubernetes service account token guidance](https://kubernetes.io/docs/tasks/configure-pod-container/configure-service-account/) · [Runner as a service](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/configure-the-application)
+
+## 4. Run everything from GitHub
+
+1. In your private repo, open **Settings → Actions → Runners** and check the runner is **Idle** with labels `self-hosted`, `linux`, `x64`, and `k8s-lab`.
+2. Open **Actions → Build Docker image and deploy to Kubernetes → Run workflow**. Choose branch `main`, select **status**, and start the run.
+3. Open the run and expand **Show cluster status**. Before the first deploy it should report an empty application namespace. This confirms GitHub can reach the runner and the runner can reach the Kubernetes API. You can now close SSH.
+4. Run the same workflow again from `main`, this time with **deploy**. Open the single job and follow the steps below.
+
+| Workflow step | Expected result |
 | --- | --- |
-| app.py, release.json, tests/ | Sample inventory API, release settings and tests |
-| Dockerfile, .dockerignore | Application image and build context |
-| k8s/bootstrap.yaml | One-time namespace and scoped deployment account |
-| k8s/deployment.yaml, k8s/service.yaml | Application and in-cluster Service |
-| k8s/kustomization.yaml | Base resources used to inject the image digest |
-| scripts/ | Image publication and Kubernetes deployment logic |
-| .github/workflows/deploy.yml | GitHub Actions entry point |
+| Run application tests | Python unit tests pass. |
+| Build, test and push Docker image | Local Docker build passes, Docker Hub gets a commit-SHA tag, and the log prints the published digest. |
+| Apply manifests and smoke test | The runner applies the Deployment and Service with that digest, waits for rollout, and prints `PASS: inventory Service returned the adapter item`. |
+| Show cluster status | Reports the Deployment, Pods, and Service. |
+
+`docker build` packages the app. `docker push` publishes the tested image. The deployment script uses `kubectl apply -k` to apply the checked-in files with that exact image digest. The smoke test uses a temporary loopback port-forward and closes it afterward. The ClusterIP Service stays inside Kubernetes.
+
+For the next release, edit `release.json` or `app.py` in the private repo, commit to `main`, and manually run **deploy** again. Use **status** to confirm the Pod or review the logs at any time. To return to the most recent Deployment revision after a bad release, use the workflow's **rollback** option. It waits for rollout and runs the same functional smoke test. Use rollback after at least two deployed revisions exist. [Manual GitHub Actions runs](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)
 
 ## If a step fails
 
-| Symptom | First check |
+| Symptom | Where to check |
 | --- | --- |
-| Runner job stays queued | Check runner service status and confirm the k8s-lab label. |
-| Docker socket permission denied | Run `docker info` as the runner service account and verify its group membership. |
-| Docker Hub denies a push | Check the two repository variables, repository existence and token write permission. |
-| Kubernetes returns Unauthorized | Renew the service account token and replace KUBECONFIG_B64. |
-| Kubernetes returns Forbidden | Confirm the bootstrap was applied to the selected cluster and namespace. |
-| Pods show ImagePullBackOff | Confirm the Docker Hub image is public and visible, then inspect Pod events and worker egress. |
-| Rollout times out | Run `kubectl -n inventory-pipeline describe deployment inventory` and describe the affected Pod. |
+| **Run workflow** is missing | Confirm `deploy.yml` is present on the default branch and Actions is enabled in your private repo. |
+| Job stays queued | Check **Settings → Actions → Runners** for the `k8s-lab` label and an online runner. If the node is stopped, start it in EC2 and wait for the systemd runner service to reconnect. |
+| Docker Hub denies the push | Check both repository variables, that the Docker Hub repository exists under that user, and that the secret's token has write access. Update the token from GitHub, then rerun. |
+| Kubernetes reports `Forbidden` | Review the first **status** run and verify the installer reached its permission checks. A revoked role or replaced cluster needs admin repair. |
+| Pod reports `ImagePullBackOff` | Expand **Show cluster status** and inspect events. Check the image is public in Docker Hub and the worker can reach the registry. |
+| Deployment or smoke test fails | Read the first failing step and the cluster snapshot. Fix the source and redeploy, or run **rollback** from GitHub. |
 
-The CI job reports a rollout or smoke failure. If a previous Deployment revision exists and you need to roll back during the lab, use `kubectl -n inventory-pipeline rollout undo deployment/inventory`, then verify with `rollout status` and the Service check.
+## Files
+
+| Path | Purpose |
+| --- | --- |
+| `.github/workflows/deploy.yml` | Manual deploy, status and rollback entry point |
+| `scripts/setup-runner.sh` | One-time installer and Kubernetes access bootstrap |
+| `app.py`, `release.json`, `tests/` | Sample inventory application and tests |
+| `Dockerfile`, `.dockerignore` | Docker packaging |
+| `k8s/` | Namespace and access reference, Deployment, Service and Kustomize base |
+| `scripts/build-and-push.sh`, `scripts/deploy.sh`, `scripts/check-service.sh` | Image publication, deployment and smoke testing |

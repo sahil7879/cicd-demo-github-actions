@@ -1,9 +1,16 @@
 name: Build Docker image and deploy to Kubernetes
 
 on:
-  #push:
-   # branches: [main]
   workflow_dispatch:
+    inputs:
+      operation:
+        description: Select a lab operation
+        type: choice
+        options:
+          - deploy
+          - status
+          - rollback
+        default: status
 
 permissions:
   contents: read
@@ -13,10 +20,12 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  deploy:
+  inventory:
     if: github.ref == 'refs/heads/main'
     runs-on: [self-hosted, linux, x64, k8s-lab]
     timeout-minutes: 20
+    env:
+      KUBECONFIG: /home/gha-inventory/.kube/config
     steps:
       - name: Check out trusted main revision
         uses: actions/checkout@v7
@@ -24,9 +33,11 @@ jobs:
           persist-credentials: false
 
       - name: Run application tests
+        if: inputs.operation == 'deploy'
         run: python3 -m unittest discover -s tests -v
 
       - name: Build, test and push Docker image
+        if: inputs.operation == 'deploy'
         id: publish
         shell: bash
         env:
@@ -36,8 +47,23 @@ jobs:
         run: bash scripts/build-and-push.sh
 
       - name: Apply manifests and smoke test
+        if: inputs.operation == 'deploy'
         shell: bash
         env:
           IMAGE_REF: ${{ steps.publish.outputs.image_ref }}
-          KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}
         run: bash scripts/deploy.sh
+
+      - name: Roll back and smoke test
+        if: inputs.operation == 'rollback'
+        shell: bash
+        run: |
+          kubectl -n inventory-pipeline rollout undo deployment/inventory
+          kubectl -n inventory-pipeline rollout status deployment/inventory --timeout=180s
+          bash scripts/check-service.sh
+
+      - name: Show cluster status
+        if: always() && !cancelled()
+        shell: bash
+        run: |
+          kubectl -n inventory-pipeline get deployment,pods,services -o wide
+          kubectl -n inventory-pipeline get events --sort-by=.metadata.creationTimestamp | tail -n 15
