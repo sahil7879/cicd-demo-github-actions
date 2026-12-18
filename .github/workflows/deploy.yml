@@ -22,7 +22,7 @@ concurrency:
 jobs:
   inventory:
     if: github.ref == 'refs/heads/main'
-    runs-on: [self-hosted, linux, x64, k8s-lab]
+    runs-on: [self-hosted, linux, x64, k8s-master]
     timeout-minutes: 20
     env:
       KUBECONFIG: /home/gha-inventory/.kube/config
