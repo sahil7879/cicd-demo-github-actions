@@ -135,6 +135,3 @@ To change the app, edit `release.json` or `app.py` and push a reviewed change to
 | Rollout times out | Run `kubectl -n inventory-pipeline describe deployment inventory` and describe the affected Pod. |
 
 The CI job reports a rollout or smoke failure. If a previous Deployment revision exists and you need to roll back during the lab, use `kubectl -n inventory-pipeline rollout undo deployment/inventory`, then verify with `rollout status` and the Service check.
-
- 
- 
